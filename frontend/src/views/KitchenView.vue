@@ -18,7 +18,8 @@
           <div v-for="i in groups.queued" :key="i.id" class="item-card">
             <div class="spread"><span class="code">{{ i.code }}</span><span class="badge b-queued">待开做</span></div>
             <div class="kv" style="margin-top:6px">
-              <span class="k">菜品</span><span>{{ i.dish_name }}</span>
+              <span class="k">菜品</span><span>{{ i.dish_name }}
+                <span v-if="i.combo_name" class="badge b-serving">{{ i.combo_name }}·{{ i.slot_name }}</span></span>
               <span class="k">规格</span><span>{{ i.spec_text }}</span>
               <span class="k">桌次行</span><span class="mono">L{{ i.line_no }}-{{ i.seq }}</span>
               <span class="k">耗时</span><span class="mono">{{ i.cook_seconds }} 秒</span>
@@ -35,7 +36,8 @@
           <div v-for="i in groups.cooking" :key="i.id" class="item-card">
             <div class="spread"><span class="code">{{ i.code }}</span><span class="badge b-cooking">制作中</span></div>
             <div class="kv" style="margin-top:6px">
-              <span class="k">菜品</span><span>{{ i.dish_name }}</span>
+              <span class="k">菜品</span><span>{{ i.dish_name }}
+                <span v-if="i.combo_name" class="badge b-serving">{{ i.combo_name }}·{{ i.slot_name }}</span></span>
               <span class="k">应做好</span>
               <span class="mono" :style="board.now >= i.cook_due_at ? 'color:var(--green);font-weight:700' : ''">
                 {{ fmt(i.cook_due_at) }}（{{ remain(i) }}）
@@ -60,7 +62,8 @@
               <span class="badge" :class="i.held ? 'b-held' : 'b-ready'">{{ i.held ? '齐套暂存中' : '待传' }}</span>
             </div>
             <div class="kv" style="margin-top:6px">
-              <span class="k">菜品</span><span>{{ i.dish_name }}</span>
+              <span class="k">菜品</span><span>{{ i.dish_name }}
+                <span v-if="i.combo_name" class="badge b-serving">{{ i.combo_name }}·{{ i.slot_name }}</span></span>
               <span class="k">做好于</span><span class="mono">{{ fmt(i.ready_at) }}</span>
               <span class="k">等待截止</span>
               <span class="mono" :style="board.now > i.ready_deadline ? 'color:var(--red);font-weight:700' : ''">
@@ -80,7 +83,9 @@
         <thead><tr><th>编号</th><th>菜品</th><th>规格</th><th>状态</th><th>责任人轨迹</th></tr></thead>
         <tbody>
           <tr v-for="i in groups.other" :key="i.id">
-            <td class="mono">{{ i.code }}</td><td>{{ i.dish_name }}</td><td class="tiny">{{ i.spec_text }}</td>
+            <td class="mono">{{ i.code }}</td>
+            <td>{{ i.dish_name }} <span v-if="i.combo_name" class="badge b-serving">{{ i.combo_name }}·{{ i.slot_name }}</span></td>
+            <td class="tiny">{{ i.spec_text }}</td>
             <td><span class="badge" :class="'b-' + i.status">{{ itemText(i) }}</span></td>
             <td class="tiny">
               <span v-if="i.handed_by">接手 {{ i.handed_by }} {{ fmt(i.handed_at) }}</span>

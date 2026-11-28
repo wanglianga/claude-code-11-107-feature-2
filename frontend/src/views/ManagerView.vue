@@ -53,6 +53,43 @@
       </div>
     </div>
 
+    <!-- 菜单管理：变更即产生新菜单修订，旧草稿报价随之失效 -->
+    <div class="card" style="margin-top:16px">
+      <h3>📋 菜单管理 <span class="tiny muted">当前菜单修订 r{{ menu.revision }}（每次保存 +1，已接受价款不受影响）</span></h3>
+      <div class="grid grid-2">
+        <div>
+          <h4 class="tiny" style="margin:4px 0">单点菜价 / 日总量（整数分）</h4>
+          <table>
+            <thead><tr><th>菜品</th><th>单价（分）</th><th>日总量</th><th>可售</th><th></th></tr></thead>
+            <tbody>
+              <tr v-for="d in dishes" :key="d.code">
+                <td class="tiny"><b>{{ d.name }}</b><br /><span class="mono muted">{{ d.code }}</span></td>
+                <td><input type="number" min="0" v-model.number="dishEdits[d.code].price" style="width:90px" /></td>
+                <td><input type="number" min="0" v-model.number="dishEdits[d.code].daily_total" style="width:70px" /></td>
+                <td class="mono tiny">{{ d.available }}（预{{ d.reserved }}｜耗{{ d.consumed }}）</td>
+                <td><button class="ghost tiny" @click="saveDish(d)">保存</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div>
+          <h4 class="tiny" style="margin:4px 0">套餐与可替换关系（补差，整数分）</h4>
+          <div v-for="c in menu.combos" :key="c.code" class="item-card" style="margin-bottom:8px">
+            <b class="tiny">{{ c.name }}（{{ c.code }}）整包 ¥{{ (c.price / 100).toFixed(2) }}</b>
+            <div v-for="s in c.slots" :key="s.slot_key" class="tiny" style="margin-top:4px">
+              「{{ s.name }}」默认 {{ s.default_dish.name }}（¥{{ (s.default_dish.price / 100).toFixed(2) }}）
+              <div v-for="sub in s.substitutions" :key="sub.id" class="row" style="margin-top:4px">
+                <span class="tiny">可换 {{ sub.dish.name }}（单点 ¥{{ (sub.dish.price / 100).toFixed(2) }}）补差</span>
+                <input type="number" min="0" v-model.number="subEdits[sub.id]" style="width:80px" />
+                <span class="tiny muted">分</span>
+                <button class="ghost tiny" @click="saveSub(sub)">保存</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- 桌次与轮次 -->
     <div class="card" style="margin-top:16px">
       <h3>🍽️ 桌次与轮次（结账另议：全部轮次结束才可关桌）</h3>
@@ -105,7 +142,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { api, uuidKey } from '../api/client'
 
 const clock = ref(0)
@@ -113,6 +150,10 @@ const lastTick = ref(null)
 const disposals = ref([])
 const sessions = ref([])
 const events = ref([])
+const dishes = ref([])
+const menu = ref({ revision: 0, combos: [] })
+const dishEdits = reactive({})
+const subEdits = reactive({})
 const customSec = ref(60)
 const presets = [
   { v: 60, label: '1 分钟' }, { v: 120, label: '2 分钟' }, { v: 360, label: '6 分钟' },
@@ -127,13 +168,40 @@ const lineText = (s) => ({
 const openDisposals = computed(() => disposals.value.filter((t) => t.status === 'open'))
 
 async function loadAll() {
-  const [c, d, s, e] = await Promise.all([
+  const [c, d, s, e, ds, m] = await Promise.all([
     api.get('/clock'), api.get('/disposals'), api.get('/sessions'), api.get('/events?limit=100'),
+    api.get('/dishes'), api.get('/menu/combos'),
   ])
   clock.value = c.now
   disposals.value = d
   sessions.value = s
   events.value = e
+  dishes.value = ds
+  menu.value = m
+  for (const x of ds) {
+    if (!dishEdits[x.code]) dishEdits[x.code] = { price: x.price, daily_total: x.daily_total }
+  }
+  for (const cb of m.combos) {
+    for (const sl of cb.slots) {
+      for (const sub of sl.substitutions) {
+        if (!(sub.id in subEdits)) subEdits[sub.id] = sub.surcharge
+      }
+    }
+  }
+}
+async function saveDish(d) {
+  try {
+    await api.patch(`/menu/dishes/${d.code}`, dishEdits[d.code])
+    window.$toast(`${d.name} 已保存，菜单修订已 +1`)
+    await loadAll()
+  } catch (e) { window.$toast(e.message, 'err') }
+}
+async function saveSub(sub) {
+  try {
+    const r = await api.patch(`/menu/substitutions/${sub.id}`, { surcharge: subEdits[sub.id] })
+    window.$toast(`补差已保存，当前菜单修订 r${r.revision}`)
+    await loadAll()
+  } catch (e) { window.$toast(e.message, 'err') }
 }
 async function advance(sec) {
   if (!sec || sec <= 0) return window.$toast('请输入有效秒数', 'err')

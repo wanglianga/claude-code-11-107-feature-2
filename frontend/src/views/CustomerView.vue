@@ -63,6 +63,45 @@
             </div>
           </div>
         </div>
+
+        <!-- 套餐点单（报价确认制） -->
+        <div class="card" style="margin-top:16px">
+          <h3>⑤ 套餐点单 <span class="tiny muted">菜单修订 r{{ comboMenu.revision }}</span></h3>
+          <p class="tiny muted">
+            套餐先生成报价（草稿不占料），顾客确认整包或拆单后才预留份量并立即展开厨房工作项。
+          </p>
+          <div v-for="c in comboMenu.combos" :key="c.code" class="item-card" style="margin-bottom:10px">
+            <div class="spread">
+              <b>{{ c.name }} <span class="muted tiny">{{ c.code }}</span></b>
+              <span class="mono">整包 ¥{{ fen(c.price) }}</span>
+            </div>
+            <div v-for="slot in c.slots" :key="slot.slot_key" class="spec-box" style="margin-top:8px">
+              <div class="tiny" style="margin-bottom:4px"><b>{{ slot.name }}</b>（{{ slot.slot_key }}）</div>
+              <label v-for="ch in slotChoices(slot)" :key="ch.code" class="tiny"
+                     style="display:flex;align-items:center;gap:4px;margin-bottom:4px">
+                <input type="radio" :name="c.code + slot.slot_key" :value="ch.code"
+                       v-model="comboChoices[c.code][slot.slot_key]" />
+                {{ ch.name }}（单点 ¥{{ fen(ch.price) }}<span v-if="ch.surcharge">，换菜补差 +¥{{ fen(ch.surcharge) }}</span>）
+                <span class="muted" :style="ch.available ? '' : 'color:var(--red)'">可售 {{ ch.available }}</span>
+              </label>
+              <div v-if="comboChoices[c.code][slot.slot_key]" class="row" style="margin-top:2px">
+                <template v-for="(opts, key) in dishSpecOptions(c, slot)" :key="key">
+                  <span class="tiny" style="width:48px">{{ key }}</span>
+                  <label v-for="o in opts" :key="o" class="tiny" style="margin:0 8px 0 0;display:flex;align-items:center;gap:3px">
+                    <input type="radio" :name="c.code + slot.slot_key + key" :value="o"
+                           v-model="comboSpecs[c.code][slot.slot_key][key]" />
+                    {{ o }}
+                  </label>
+                </template>
+              </div>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <label style="margin:0">份数</label>
+              <input v-model.number="comboQty[c.code]" type="number" min="1" max="10" style="width:70px" />
+              <button class="primary" @click="createComboQuote(c)">生成报价</button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- 右：购物车、确认与进度 -->
@@ -95,6 +134,72 @@
           </div>
         </div>
 
+        <!-- 待确认报价 -->
+        <div class="card" style="margin-top:16px" v-if="session">
+          <h3>⑥ 待确认报价 <span class="pill-count" v-if="draftQuotes.length">{{ draftQuotes.length }}</span></h3>
+          <p class="tiny muted">报价固定菜单修订、菜品与口味；菜单变更后旧报价失效需重新报价。接受时才预留份量。</p>
+          <div v-for="q in draftQuotes" :key="q.id" class="item-card" style="margin-bottom:10px">
+            <div class="spread">
+              <b class="mono">{{ q.code }}</b>
+              <span class="badge b-cooking">{{ quoteKindText(q.kind) }}</span>
+              <span class="tiny muted">修订 r{{ q.menu_revision }}</span>
+            </div>
+            <div class="tiny" style="margin-top:4px">
+              {{ q.combo_name }}<span v-if="q.kind === 'new'"> ×{{ q.qty }}</span>
+              <span v-if="q.line_no">｜针对销售行 L{{ q.line_no }}</span>
+            </div>
+            <table style="margin-top:6px">
+              <thead><tr><th>槽位</th><th>菜品/口味</th><th>单点价</th><th>补差</th></tr></thead>
+              <tbody>
+                <tr v-for="(cp, i) in q.components" :key="i">
+                  <td class="tiny">{{ cp.slot_name }}</td>
+                  <td class="tiny"><b>{{ cp.dish_name }}</b>（{{ cp.spec_text }}）</td>
+                  <td class="mono tiny">¥{{ fen(cp.unit_price) }}</td>
+                  <td class="mono tiny">{{ cp.surcharge ? '+' + fen(cp.surcharge) : '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="grid grid-2" style="margin-top:8px;gap:8px">
+              <div class="item-card" style="background:var(--green-soft)">
+                <b class="tiny">整包 ¥{{ fen(q.package_total) }}</b>
+                <div class="tiny muted">{{ q.consequences.package }}</div>
+              </div>
+              <div class="item-card" style="background:var(--blue-soft)">
+                <b class="tiny">拆单 ¥{{ fen(q.split_total) }}</b>
+                <div class="tiny muted">{{ q.consequences.split }}</div>
+              </div>
+            </div>
+            <div v-if="q.kind === 'new'" class="row" style="margin-top:8px">
+              <label style="margin:0">销售方式</label>
+              <select v-model="acceptDraft[q.id].mode">
+                <option value="package">整包（¥{{ fen(q.package_total) }}）</option>
+                <option value="split">拆单（¥{{ fen(q.split_total) }}）</option>
+              </select>
+              <select v-model="acceptDraft[q.id].policy">
+                <option value="batch">齐套出餐</option>
+                <option value="immediate">分次出餐</option>
+              </select>
+            </div>
+            <div v-else class="tiny muted" style="margin-top:6px">
+              沿用销售行原销售方式（{{ q.line_no ? modeText(lineModeOf(q.line_id)) : '—' }}），接受后按该方式计价。
+            </div>
+            <div class="row" style="margin-top:8px">
+              <button class="primary" @click="acceptQuote(q)">接受报价（原子预留份量）</button>
+              <button class="ghost" @click="rejectQuote(q)">拒绝</button>
+            </div>
+          </div>
+          <p v-if="!draftQuotes.length" class="muted tiny">暂无待确认报价；在⑤生成套餐报价，或在④对套餐行发起换菜/撤组件。</p>
+          <div v-if="historyQuotes.length" style="margin-top:8px">
+            <div class="tiny muted" style="margin-bottom:4px">报价历史：</div>
+            <div v-for="q in historyQuotes" :key="q.id" class="tiny muted">
+              <span class="mono">{{ q.code }}</span> {{ quoteKindText(q.kind) }}
+              <span class="badge" :class="q.status === 'accepted' ? 'b-served' : 'b-cancelled'">
+                {{ quoteStatusText(q.status) }}</span>
+              <span v-if="q.accepted_total != null">成交 ¥{{ fen(q.accepted_total) }}（{{ modeText(q.sale_mode) }}）</span>
+            </div>
+          </div>
+        </div>
+
         <div class="card" style="margin-top:16px" v-if="session">
           <h3>④ 本桌进度 <span class="pill-count" v-if="session.not_received_count">{{ session.not_received_count }}</span></h3>
           <p class="tiny muted">顾客尚未收到 {{ session.not_received_count }} 份（含转处置的份）。全部送达或处置确认完，本轮才结束。</p>
@@ -109,17 +214,83 @@
             <table style="margin-top:8px">
               <thead><tr><th>行号</th><th>菜（快照）</th><th>份</th><th>状态</th><th>操作</th></tr></thead>
               <tbody>
-                <tr v-for="l in r.lines" :key="l.id">
-                  <td class="mono">L{{ l.line_no }}</td>
-                  <td>{{ l.dish_name }}<br /><span class="tiny muted">{{ l.spec_text }}</span>
-                    <span v-if="l.remark" class="tiny">｜备注:{{ l.remark }}</span></td>
-                  <td class="mono">{{ l.served_qty }}/{{ l.qty }}<span class="tiny muted">（原{{ l.original_qty }}）</span></td>
-                  <td><span class="badge" :class="lineBadge(l)">{{ lineText(l) }}</span></td>
-                  <td>
-                    <button v-if="l.status === 'active'" class="ghost tiny" @click="tryCancel(l)">退单</button>
-                    <button v-if="l.status === 'active'" class="ghost tiny" @click="tryReduce(l)">减份</button>
-                  </td>
-                </tr>
+                <template v-for="l in r.lines" :key="l.id">
+                  <tr>
+                    <td class="mono">L{{ l.line_no }}</td>
+                    <td>
+                      {{ l.dish_name }}
+                      <span v-if="l.kind === 'combo'" class="badge b-serving">{{ modeText(l.sale_mode) }}</span>
+                      <br /><span class="tiny muted">{{ l.spec_text }}</span>
+                      <span v-if="l.remark" class="tiny">｜备注:{{ l.remark }}</span>
+                      <div v-if="l.kind === 'combo'" class="tiny" style="margin-top:4px">
+                        应收 <b class="mono">¥{{ fen(l.accepted_total) }}</b>
+                      </div>
+                    </td>
+                    <td class="mono">{{ l.served_qty }}/{{ l.qty }}<span class="tiny muted">（原{{ l.original_qty }}）</span></td>
+                    <td><span class="badge" :class="lineBadge(l)">{{ lineText(l) }}</span></td>
+                    <td>
+                      <button v-if="l.status === 'active'" class="ghost tiny" @click="tryCancel(l)">退单</button>
+                      <button v-if="l.status === 'active' && l.kind === 'dish'" class="ghost tiny" @click="tryReduce(l)">减份</button>
+                    </td>
+                  </tr>
+                  <tr v-if="l.kind === 'combo'">
+                    <td></td>
+                    <td colspan="4">
+                      <div v-for="cp in l.components" :key="cp.id" class="tiny"
+                           :style="cp.status === 'active' ? '' : 'opacity:.55;text-decoration:line-through'"
+                           style="margin-bottom:4px">
+                        <span class="badge" :class="cp.status === 'active' ? 'b-active' : 'b-cancelled'">
+                          {{ cp.slot_name }}·第{{ cp.gen }}代</span>
+                        {{ cp.dish_name }}（{{ cp.spec_text }}）
+                        单点 ¥{{ fen(cp.unit_price) }}<span v-if="cp.surcharge">＋补差 ¥{{ fen(cp.surcharge) }}</span>
+                        <span v-for="w in cp.items" :key="w.id" class="badge" :class="'b-' + w.status" style="margin-left:4px">
+                          {{ w.code }} {{ itemText(w) }}</span>
+                        <span v-if="cp.status !== 'active'">（{{ compStatusText(cp.status) }}）</span>
+                      </div>
+                      <div v-if="l.status === 'active'" class="row" style="margin-top:6px">
+                        <button class="ghost tiny" @click="toggleSwap(l)">换菜（报价确认）</button>
+                        <template v-if="l.sale_mode === 'package'">
+                          <button v-for="cp in activeComponents(l)" :key="'rm' + cp.id" class="ghost tiny"
+                                  @click="createRemoveQuote(l, cp)">撤{{ cp.slot_name }}（整包重报价）</button>
+                        </template>
+                        <template v-else>
+                          <button v-for="cp in activeComponents(l)" :key="'cc' + cp.id" class="ghost tiny"
+                                  @click="cancelComponent(l, cp)">取消{{ cp.slot_name }}（拆单独立取消）</button>
+                        </template>
+                      </div>
+                      <!-- 换菜表单 -->
+                      <div v-if="swapForms[l.id]?.open" class="item-card" style="margin-top:6px;background:var(--gray-soft)">
+                        <div class="row">
+                          <label style="margin:0">槽位</label>
+                          <select v-model="swapForms[l.id].slot_key" @change="swapSlotChanged(l)">
+                            <option v-for="cp in activeComponents(l)" :key="cp.slot_key" :value="cp.slot_key">
+                              {{ cp.slot_name }}（当前：{{ cp.dish_name }}）
+                            </option>
+                          </select>
+                          <label style="margin:0">换成</label>
+                          <select v-model="swapForms[l.id].to_dish_code">
+                            <option v-for="t in swapTargets(l)" :key="t.code" :value="t.code">
+                              {{ t.name }}（单点 ¥{{ fen(t.price) }}<template v-if="t.surcharge">＋补差 ¥{{ fen(t.surcharge) }}</template>）
+                            </option>
+                          </select>
+                        </div>
+                        <div class="row" style="margin-top:6px" v-if="swapTargetDish(l)">
+                          <template v-for="(opts, key) in swapTargetDish(l).spec_options" :key="key">
+                            <span class="tiny" style="width:48px">{{ key }}</span>
+                            <label v-for="o in opts" :key="o" class="tiny" style="margin:0 8px 0 0;display:flex;align-items:center;gap:3px">
+                              <input type="radio" :name="'swap' + l.id + key" :value="o" v-model="swapForms[l.id].spec[key]" />
+                              {{ o }}
+                            </label>
+                          </template>
+                        </div>
+                        <div class="row" style="margin-top:6px">
+                          <button class="primary" @click="createSwapQuote(l)">生成换菜报价</button>
+                          <button class="ghost" @click="swapForms[l.id].open = false">收起</button>
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                </template>
               </tbody>
             </table>
           </div>
@@ -127,6 +298,7 @@
             <b class="tiny">尚未收到的份：</b>
             <div v-for="i in session.not_received" :key="i.id" class="tiny" style="margin-top:4px">
               <span class="mono">{{ i.code }}</span> {{ i.dish_name }}（{{ i.spec_text }}）
+              <span v-if="i.combo_name" class="badge b-serving">{{ i.combo_name }}·{{ i.slot_name }}</span>
               <span class="badge" :class="i.status === 'disposal' ? 'b-disposal' : 'b-' + i.status">
                 {{ itemText(i) }}
               </span>
@@ -135,6 +307,69 @@
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- 改单记录 -->
+    <div class="card" style="margin-top:16px" v-if="session">
+      <h3>⑦ 改单记录（每次报价/接受/取消都可对照）</h3>
+      <table>
+        <thead><tr><th>时刻</th><th>类型</th><th>说明</th><th>价款变化</th><th>操作者</th></tr></thead>
+        <tbody>
+          <tr v-for="c in changes" :key="c.id">
+            <td class="mono">{{ fmt(c.ts) }}</td>
+            <td><span class="badge b-cooking">{{ changeKindText(c.kind) }}</span></td>
+            <td class="tiny">{{ c.summary }}</td>
+            <td class="mono tiny">
+              <template v-if="c.price_before != null || c.price_after != null">
+                {{ c.price_before != null ? '¥' + fen(c.price_before) : '—' }}
+                → {{ c.price_after != null ? '¥' + fen(c.price_after) : '—' }}
+              </template>
+              <template v-else>—</template>
+            </td>
+            <td class="tiny">{{ c.actor }}</td>
+          </tr>
+          <tr v-if="!changes.length"><td colspan="5" class="muted tiny">暂无改单记录</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- 销售厨房关系视图 -->
+    <div class="card" style="margin-top:16px" v-if="session && relations">
+      <h3>⑧ 销售厨房关系视图（销售行 → 组件 → 厨房工作项）</h3>
+      <table>
+        <thead><tr><th>销售行</th><th>方式</th><th>应收</th><th>组件（槽位/菜品/代际）</th><th>厨房工作项</th></tr></thead>
+        <tbody>
+          <tr v-for="l in relations.lines" :key="l.line_no">
+            <td class="mono">L{{ l.line_no }}<br /><span class="tiny muted">{{ l.name }}</span></td>
+            <td><span class="badge" :class="l.kind === 'combo' ? 'b-serving' : 'b-queued'">
+              {{ l.kind === 'combo' ? modeText(l.sale_mode) : '单点' }}</span>
+              <div class="tiny muted">{{ lineStatusText(l.status) }}</div></td>
+            <td class="mono">¥{{ fen(l.accepted_total) }}</td>
+            <td class="tiny">
+              <template v-if="l.components.length">
+                <div v-for="cp in l.components" :key="cp.id"
+                     :style="cp.status === 'active' ? '' : 'opacity:.55;text-decoration:line-through'">
+                  {{ cp.slot_name }}：{{ cp.dish_name }}（第{{ cp.gen }}代）
+                  单点 ¥{{ fen(cp.unit_price) }}<span v-if="cp.surcharge">＋{{ fen(cp.surcharge) }}</span>
+                  <span class="badge" :class="cp.status === 'active' ? 'b-active' : 'b-cancelled'">
+                    {{ compStatusText(cp.status) }}</span>
+                </div>
+              </template>
+              <span v-else class="muted">—</span>
+            </td>
+            <td class="tiny">
+              <template v-if="l.components.length">
+                <div v-for="cp in l.components" :key="'w' + cp.id">
+                  <span v-for="w in cp.work_items" :key="w.id" class="badge" :class="'b-' + w.status"
+                        style="margin:1px 3px">{{ w.code }} {{ wiText(w.status) }}</span>
+                </div>
+              </template>
+              <span v-for="w in l.work_items" :key="w.id" class="badge" :class="'b-' + w.status"
+                    style="margin:1px 3px">{{ w.code }} {{ wiText(w.status) }}</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   </div>
 </template>
@@ -153,22 +388,56 @@ const remarks = reactive({})
 const specDraft = reactive({})
 const cartLines = ref([])
 
+// 套餐与报价
+const comboMenu = ref({ revision: 0, combos: [] })
+const comboChoices = reactive({})
+const comboSpecs = reactive({})
+const comboQty = reactive({})
+const quotes = ref([])
+const acceptDraft = reactive({})
+const changes = ref([])
+const relations = ref(null)
+const swapForms = reactive({})
+
 const stationMap = { HOT: '热菜', STM: '蒸炖', CLD: '冷菜', STD: '标配' }
 const stationText = (s) => stationMap[s] || s
+const fen = (v) => (v / 100).toFixed(2)
+const fmt = (sec) => sec == null ? '—'
+  : `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`
 const itemText = (i) => ({
   queued: '待开做', cooking: '制作中', ready: i.held ? '齐套暂存' : '待传',
   serving: '传菜中', served: '已到桌', cancelled: '已取消', disposal: '转处置',
 }[i.status])
+const wiText = (s) => ({
+  queued: '待开做', cooking: '制作中', ready: '待传', serving: '传菜中',
+  served: '已到桌', cancelled: '已作废', disposal: '转处置',
+}[s] || s)
 const lineText = (l) => ({
   active: `进行中（已到${l.served_qty}份）`, fully_served: '全部到桌', cancelled: '已取消', draft: '草稿',
 }[l.status])
+const lineStatusText = (s) => ({
+  active: '进行中', fully_served: '全部到桌', cancelled: '已取消', draft: '草稿',
+}[s] || s)
 const lineBadge = (l) => l.status === 'fully_served' ? 'b-served' : l.status === 'cancelled' ? 'b-cancelled' : 'b-cooking'
+const modeText = (m) => ({ package: '整包', split: '拆单' }[m] || m || '—')
+const quoteKindText = (k) => ({ new: '新套餐单', swap: '换菜', remove: '撤组件' }[k] || k)
+const quoteStatusText = (s) => ({
+  draft: '待确认', accepted: '已接受', superseded: '已被取代', rejected: '已拒绝',
+}[s] || s)
+const compStatusText = (s) => ({ active: '有效', swapped: '已被换下', cancelled: '已取消' }[s] || s)
+const changeKindText = (k) => ({
+  quote_created: '报价', quote_accepted: '接受报价', quote_rejected: '拒绝报价',
+  component_cancelled: '取消组件',
+}[k] || k)
 
 const canConfirm = computed(() => cartLines.value.length > 0 && session.value?.status === 'active')
+const draftQuotes = computed(() => quotes.value.filter((q) => q.status === 'draft'))
+const historyQuotes = computed(() => quotes.value.filter((q) => q.status !== 'draft'))
+
 function canAdd(d) {
-  const cur = cart[d.code]
   return d.available > 0 && specDraft[d.code] && Object.keys(specDraft[d.code]).length === Object.keys(d.spec_options).length
 }
+const activeComponents = (l) => l.components.filter((c) => c.status === 'active')
 
 async function loadDishes() {
   dishes.value = await api.get('/dishes')
@@ -187,6 +456,36 @@ async function loadSessions() {
 }
 async function refreshSession(id) {
   session.value = await api.get(`/sessions/${id}`)
+  await Promise.all([loadQuotes(id), loadChanges(id), loadRelations(id)])
+}
+async function loadQuotes(id) {
+  quotes.value = await api.get(`/sessions/${id}/quotes`)
+  for (const q of quotes.value) {
+    if (!acceptDraft[q.id]) acceptDraft[q.id] = { mode: 'package', policy: 'batch' }
+  }
+}
+async function loadChanges(id) {
+  changes.value = await api.get(`/sessions/${id}/changes`)
+}
+async function loadRelations(id) {
+  relations.value = await api.get(`/sessions/${id}/relations`)
+}
+async function loadCombos() {
+  comboMenu.value = await api.get('/menu/combos')
+  for (const c of comboMenu.value.combos) {
+    if (!comboChoices[c.code]) {
+      comboChoices[c.code] = Object.fromEntries(c.slots.map((s) => [s.slot_key, s.default_dish.code]))
+    }
+    if (!comboSpecs[c.code]) comboSpecs[c.code] = {}
+    for (const s of c.slots) {
+      if (!comboSpecs[c.code][s.slot_key]) {
+        comboSpecs[c.code][s.slot_key] = Object.fromEntries(
+          Object.entries(s.default_dish.spec_options).map(([k, v]) => [k, v[0]]),
+        )
+      }
+    }
+    if (!comboQty[c.code]) comboQty[c.code] = 1
+  }
 }
 function pickSession(id) { if (id) refreshSession(Number(id)) }
 
@@ -250,9 +549,140 @@ async function tryReduce(l) {
   } catch (e) { window.$toast(e.message, 'err') }
 }
 
+// ---------------- 套餐报价 ----------------
+
+function slotChoices(slot) {
+  return [
+    { ...slot.default_dish, surcharge: 0 },
+    ...slot.substitutions.map((s) => ({ ...s.dish, surcharge: s.surcharge })),
+  ]
+}
+function dishSpecOptions(combo, slot) {
+  const code = comboChoices[combo.code]?.[slot.slot_key]
+  const ch = slotChoices(slot).find((x) => x.code === code)
+  return ch ? ch.spec_options : {}
+}
+
+async function createComboQuote(c) {
+  if (!session.value || session.value.status !== 'active') {
+    return window.$toast('请先开一个用餐中的桌次', 'err')
+  }
+  try {
+    const choices = c.slots.map((s) => ({
+      slot_key: s.slot_key,
+      dish_code: comboChoices[c.code][s.slot_key],
+      spec: { ...comboSpecs[c.code][s.slot_key] },
+    }))
+    const q = await api.post(`/sessions/${session.value.id}/combo-quotes`, {
+      combo_code: c.code, qty: comboQty[c.code] || 1, choices,
+    })
+    window.$toast(`报价 ${q.code} 已生成：整包 ¥${fen(q.package_total)} / 拆单 ¥${fen(q.split_total)}，请在⑥确认`)
+    await loadQuotes(session.value.id)
+  } catch (e) { window.$toast(e.message, 'err') }
+}
+
+async function acceptQuote(q) {
+  try {
+    const body = q.kind === 'new'
+      ? { sale_mode: acceptDraft[q.id].mode, dispatch_policy: acceptDraft[q.id].policy }
+      : {}
+    const r = await api.post(`/quotes/${q.id}/accept`, body, uuidKey())
+    window.$toast(`报价 ${q.code} 已接受：应收 ¥${fen(r.accepted_total)}，厨房工作项已展开`)
+    await Promise.all([loadDishes(), refreshSession(session.value.id), loadCombos()])
+  } catch (e) {
+    window.$toast(e.message, 'err')
+    await loadQuotes(session.value.id)
+  }
+}
+async function rejectQuote(q) {
+  try {
+    await api.post(`/quotes/${q.id}/reject`, {})
+    window.$toast(`报价 ${q.code} 已拒绝`)
+    await loadQuotes(session.value.id)
+  } catch (e) { window.$toast(e.message, 'err') }
+}
+
+// ---------------- 换菜 / 撤组件 ----------------
+
+function comboOf(line) {
+  return comboMenu.value.combos.find((c) => c.code === line.combo_code)
+}
+function toggleSwap(l) {
+  if (!swapForms[l.id]) swapForms[l.id] = { open: false, slot_key: '', to_dish_code: '', spec: {} }
+  const f = swapForms[l.id]
+  f.open = !f.open
+  if (f.open) {
+    const first = activeComponents(l)[0]
+    f.slot_key = first?.slot_key || ''
+    const targets = swapTargets(l)
+    f.to_dish_code = targets[0]?.code || ''
+    initSwapSpec(l)
+  }
+}
+function swapSlotChanged(l) {
+  const targets = swapTargets(l)
+  swapForms[l.id].to_dish_code = targets[0]?.code || ''
+  initSwapSpec(l)
+}
+function swapTargets(l) {
+  const combo = comboOf(l)
+  if (!combo) return []
+  const slot = combo.slots.find((s) => s.slot_key === swapForms[l.id].slot_key)
+  if (!slot) return []
+  const cur = activeComponents(l).find((c) => c.slot_key === slot.slot_key)
+  return slotChoices(slot).filter((ch) => ch.code !== cur?.dish_code)
+}
+function swapTargetDish(l) {
+  const targets = swapTargets(l)
+  return targets.find((t) => t.code === swapForms[l.id]?.to_dish_code)
+}
+function initSwapSpec(l) {
+  const t = swapTargetDish(l)
+  swapForms[l.id].spec = t
+    ? Object.fromEntries(Object.entries(t.spec_options).map(([k, v]) => [k, v[0]]))
+    : {}
+}
+async function createSwapQuote(l) {
+  const f = swapForms[l.id]
+  try {
+    const q = await api.post(`/lines/${l.id}/swap-quotes`, {
+      slot_key: f.slot_key, to_dish_code: f.to_dish_code, spec: { ...f.spec },
+    })
+    window.$toast(`换菜报价 ${q.code} 已生成：整包 ¥${fen(q.package_total)} / 拆单 ¥${fen(q.split_total)}，请在⑥确认`)
+    f.open = false
+    await loadQuotes(session.value.id)
+  } catch (e) { window.$toast(e.message, 'err') }
+}
+async function createRemoveQuote(l, cp) {
+  if (!confirm(`整包撤下「${cp.slot_name}」需为剩余组件重新报价并再次确认（不是简单减单点价）。继续？`)) return
+  try {
+    const q = await api.post(`/lines/${l.id}/remove-quotes`, { slot_key: cp.slot_key })
+    window.$toast(`撤组件报价 ${q.code} 已生成：剩余重报价 ¥${fen(q.package_total)}，请在⑥确认`)
+    await loadQuotes(session.value.id)
+  } catch (e) { window.$toast(e.message, 'err') }
+}
+async function cancelComponent(l, cp) {
+  if (!confirm(`拆单行可独立取消未开做组件「${cp.dish_name}」，行价款将按剩余组件单点价重算。继续？`)) return
+  try {
+    const r = await api.post(`/components/${cp.id}/cancel`, {}, uuidKey())
+    window.$toast(`组件已取消，行价款变为 ¥${fen(r.accepted_total)}`)
+    await Promise.all([loadDishes(), refreshSession(session.value.id)])
+  } catch (e) { window.$toast(e.message, 'err') }
+}
+function lineModeOf(lineId) {
+  for (const r of session.value?.rounds || []) {
+    const l = r.lines.find((x) => x.id === lineId)
+    if (l) return l.sale_mode
+  }
+  return null
+}
+
 onMounted(async () => {
-  await loadDishes()
-  await loadSessions()
-  setInterval(() => { if (session.value) refreshSession(session.value.id); loadDishes() }, 4000)
+  await Promise.all([loadDishes(), loadSessions(), loadCombos()])
+  setInterval(() => {
+    if (session.value) refreshSession(session.value.id)
+    loadDishes()
+    loadCombos()
+  }, 4000)
 })
 </script>

@@ -1,7 +1,7 @@
 """核心领域服务：所有状态流转都在事务内完成，行锁保证并发正确性。"""
 import json
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from ..clock import get_now
 from ..models import (
@@ -11,6 +11,7 @@ from ..models import (
     EventLog,
     IdempotencyRecord,
     OrderLine,
+    OrderLineComponent,
     OrderRound,
     Staff,
     WorkItem,
@@ -90,11 +91,26 @@ def available(dish: Dish) -> int:
     return dish.daily_total - dish.reserved - dish.consumed
 
 
+def item_dish_code(db, item: WorkItem) -> str:
+    """工作项对应的菜品码：套餐组件项走组件，单点项走点单行。"""
+    if item.component_id:
+        comp = db.get(OrderLineComponent, item.component_id)
+        return comp.dish_code
+    return db.get(OrderLine, item.line_id).dish_code
+
+
+def lock_item_dish(db, item: WorkItem) -> Dish:
+    return db.scalar(
+        select(Dish).where(Dish.code == item_dish_code(db, item)).with_for_update()
+    )
+
+
 # ---------------- 顾客侧 ----------------
 
 def create_session(db, physical_table_no: str, ts: int) -> DiningSession:
-    total = db.query(DiningSession).count()
-    code = f"T-{1001 + total}"
+    # 序列发号：并发开桌各自取唯一桌次号（原 count(*) 方式有重复号竞态）
+    seq = db.execute(text("SELECT nextval('dining_session_code_seq')")).scalar()
+    code = f"T-{1000 + seq}"
     session = DiningSession(
         code=code,
         physical_table_no=physical_table_no,
@@ -160,6 +176,7 @@ def confirm_order(db, session_id: int, payload: dict, ts: int) -> OrderRound:
             session_id=session.id,
             round_id=rnd.id,
             line_no=line_no,
+            kind="dish",
             dish_code=dish.code,
             dish_name_snapshot=dish.name,
             spec_snapshot=json.dumps(l["spec"], ensure_ascii=False),
@@ -169,6 +186,7 @@ def confirm_order(db, session_id: int, payload: dict, ts: int) -> OrderRound:
             original_qty=l["qty"],
             remark=l.get("remark", ""),
             status="active",
+            accepted_total=dish.price * l["qty"],
             created_at=ts,
         )
         db.add(line)
@@ -210,11 +228,20 @@ def cancel_line(db, line_id: int, ts: int) -> OrderLine:
             f"行 L{line.line_no} 已有 {len(started)} 份开做/出餐，普通退单被拒绝；"
             "如需撤行请由值班经理走撤行处置流程",
         )
-    dish = db.scalar(select(Dish).where(Dish.code == line.dish_code).with_for_update())
+    # 按菜品分组释放预留（套餐行各组件可能对应不同菜品）
+    dish_codes = {item_dish_code(db, i) for i in items}
+    dish_map = {d.code: d for d in lock_dishes(db, dish_codes)} if dish_codes else {}
     for item in items:
         item.status = CANCELLED
-    dish.reserved -= len(items)
+        dish_map[item_dish_code(db, item)].reserved -= 1
+    if line.kind == "combo":
+        for comp in db.scalars(
+            select(OrderLineComponent).where(OrderLineComponent.line_id == line.id)
+        ).all():
+            if comp.status == "active":
+                comp.status = "cancelled"
     line.status = "cancelled"
+    line.accepted_total = 0
     log_event(db, ts, "line.cancelled", "customer", line.session_id,
               {"line_no": line.line_no, "released": len(items)})
     _release_held(db, line.round_id)
@@ -227,6 +254,8 @@ def reduce_line(db, line_id: int, new_qty: int, ts: int) -> OrderLine:
     line = db.get(OrderLine, line_id)
     if line is None:
         raise DomainError(404, "点单行不存在")
+    if line.kind == "combo":
+        raise DomainError(422, "套餐行不支持减份，请使用换菜/撤组件报价流程")
     if line.status != "active":
         raise DomainError(409, f"行 L{line.line_no} 非活动状态，不能改单")
     if new_qty >= line.qty:
@@ -246,11 +275,13 @@ def reduce_line(db, line_id: int, new_qty: int, ts: int) -> OrderLine:
         item.status = CANCELLED
     dish.reserved -= remove
     line.qty = new_qty
+    line.accepted_total = line.unit_price * new_qty
     log_event(db, ts, "line.reduced", "customer", line.session_id,
               {"line_no": line.line_no, "removed": remove})
     _release_held(db, line.round_id)
     if new_qty == 0:
         line.status = "cancelled"
+        line.accepted_total = 0
         _maybe_end_round(db, line.round_id, ts)
     return line
 
@@ -265,12 +296,13 @@ def withdraw_line(db, line_id: int, staff: Staff, ts: int) -> dict:
     items = db.scalars(
         select(WorkItem).where(WorkItem.line_id == line.id).with_for_update()
     ).all()
-    dish = db.scalar(select(Dish).where(Dish.code == line.dish_code).with_for_update())
+    dish_codes = {item_dish_code(db, i) for i in items}
+    dish_map = {d.code: d for d in lock_dishes(db, dish_codes)} if dish_codes else {}
     released, disposed = 0, 0
     for item in items:
         if item.status == QUEUED:
             item.status = CANCELLED
-            dish.reserved -= 1
+            dish_map[item_dish_code(db, item)].reserved -= 1
             released += 1
         elif item.status in (COOKING, READY, SERVING):
             item.status = DISPOSAL
@@ -284,11 +316,18 @@ def withdraw_line(db, line_id: int, staff: Staff, ts: int) -> dict:
             ))
             disposed += 1
         # 已 served 的不可撤；已 disposal/cancelled 跳过
+    if line.kind == "combo":
+        for comp in db.scalars(
+            select(OrderLineComponent).where(OrderLineComponent.line_id == line.id)
+        ).all():
+            if comp.status == "active":
+                comp.status = "cancelled"
     served_n = sum(1 for i in items if i.status == SERVED)
     if served_n:
         _refresh_line_status(db, line.round_id)
     else:
         line.status = "cancelled"
+        line.accepted_total = 0
     log_event(db, ts, "line.withdrawn", staff.username, line.session_id,
               {"line_no": line.line_no, "released": released, "disposed": disposed})
     _release_held(db, line.round_id)
@@ -318,7 +357,7 @@ def start_items(db, item_ids: list[int], staff: Staff, ts: int) -> dict:
             continue
         if item.status != QUEUED:
             raise DomainError(409, f"{item.code} 状态为 {item.status}，不能开做")
-        dish = db.scalar(select(Dish).where(Dish.code == db.get(OrderLine, item.line_id).dish_code).with_for_update())
+        dish = lock_item_dish(db, item)
         # 预留转实际耗用
         dish.reserved -= 1
         dish.consumed += 1
@@ -348,8 +387,7 @@ def complete_items(db, item_ids: list[int], staff: Staff | None, ts: int,
             raise DomainError(409, f"{item.code} 状态为 {item.status}，不能确认做好")
         if ts < item.cook_due_at:
             raise DomainError(409, f"{item.code} 尚未到做好时刻（还需 {item.cook_due_at - ts} 秒）")
-        line = db.get(OrderLine, item.line_id)
-        dish = db.scalar(select(Dish).where(Dish.code == line.dish_code).with_for_update())
+        dish = lock_item_dish(db, item)
         item.status = READY
         item.ready_at = ts
         item.ready_deadline = ts + dish.max_wait_seconds

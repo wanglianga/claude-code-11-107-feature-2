@@ -4,7 +4,14 @@ from sqlalchemy import select
 
 from .clock import get_now
 from .database import session_scope
-from .models import Dish, Staff
+from .models import (
+    Combo,
+    ComboSlot,
+    Dish,
+    MenuRevision,
+    SlotSubstitution,
+    Staff,
+)
 
 DISHES = [
     {
@@ -67,6 +74,52 @@ DISHES = [
         "price": 1500,
         "spec_options": {"配料": ["红豆", "珍珠", "两者都要"]},
     },
+    # ---- 套餐换菜题面用菜：A 单点 20 元、B 15 元、C 25 元（整数分） ----
+    {
+        "code": "PA01",
+        "name": "香煎鸡腿排",  # 题面 A
+        "station": "HOT",
+        "cook_seconds": 300,
+        "max_wait_seconds": 600,
+        "daily_total": 20,
+        "price": 2000,
+        "spec_options": {"辣度": ["不辣", "微辣"]},
+    },
+    {
+        "code": "PB01",
+        "name": "奶油蘑菇汤",  # 题面 B
+        "station": "STM",
+        "cook_seconds": 120,
+        "max_wait_seconds": 600,
+        "daily_total": 20,
+        "price": 1500,
+        "spec_options": {"咸淡": ["清淡", "标准"]},
+    },
+    {
+        "code": "PC01",
+        "name": "黑松露薯泥",  # 题面 C
+        "station": "CLD",
+        "cook_seconds": 90,
+        "max_wait_seconds": 300,
+        "daily_total": 8,
+        "price": 2500,
+        "spec_options": {"温度": ["常温", "冰镇"]},
+    },
+]
+
+# 套餐：A+B 整包 30 元（3000 分）；B 可换 C，补差 +10 元（1000 分）
+COMBOS = [
+    {
+        "code": "MB01",
+        "name": "午间轻食套餐",
+        "price": 3000,
+        "slots": [
+            {"slot_key": "main", "name": "主菜", "default_dish_code": "PA01", "sort": 1,
+             "substitutions": []},
+            {"slot_key": "soup", "name": "配汤", "default_dish_code": "PB01", "sort": 2,
+             "substitutions": [{"dish_code": "PC01", "surcharge": 1000}]},
+        ],
+    },
 ]
 
 STAFF = [
@@ -98,6 +151,30 @@ def seed():
                         spec_options=json.dumps(d["spec_options"], ensure_ascii=False),
                     )
                 )
+        if db.scalar(select(Combo).limit(1)) is None:
+            for c in COMBOS:
+                db.add(Combo(code=c["code"], name=c["name"], price=c["price"], active=True))
+                for s in c["slots"]:
+                    slot = ComboSlot(
+                        combo_code=c["code"],
+                        slot_key=s["slot_key"],
+                        name=s["name"],
+                        default_dish_code=s["default_dish_code"],
+                        sort=s["sort"],
+                    )
+                    db.add(slot)
+                    db.flush()
+                    for sub in s["substitutions"]:
+                        db.add(
+                            SlotSubstitution(
+                                slot_id=slot.id,
+                                dish_code=sub["dish_code"],
+                                surcharge=sub["surcharge"],
+                            )
+                        )
+        now = get_now(db)
+        if db.scalar(select(MenuRevision).limit(1)) is None:
+            db.add(MenuRevision(note="初始菜单", created_at=now))
         existing = {s.username for s in db.scalars(select(Staff)).all()}
         for username, pw, name, role, station in STAFF:
             if username not in existing:

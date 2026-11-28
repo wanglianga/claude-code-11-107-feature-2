@@ -8,24 +8,33 @@ from . import serializers
 from .clock import advance, get_now
 from .database import get_db, init_db, session_scope
 from .models import (
+    ComboQuote,
     Dish,
     DisposalTask,
     DiningSession,
+    OrderChange,
     OrderLine,
     OrderRound,
     WorkItem,
 )
 from .schemas import (
+    AcceptQuoteIn,
     AdvanceIn,
+    ComboQuoteIn,
     ConfirmIn,
+    DishUpdateIn,
     DisposalConfirmIn,
     ItemIdsIn,
     LoginIn,
     ModifyLineIn,
+    RemoveQuoteIn,
     SessionIn,
+    SubstitutionUpdateIn,
+    SwapQuoteIn,
 )
 from .security import current_staff, issue_token
 from .seed import seed
+from .services import combo as combo_svc
 from .services import domain
 from .services.domain import DomainError, idem_get, idem_put
 
@@ -382,6 +391,170 @@ def close_session(session_id: int, staff=Depends(current_staff), db=Depends(get_
         raise HTTPException(e.status_code, e.detail)
     db.commit()
     return serializers.session_out(db, s, get_now(db))
+
+
+# ---------------- 套餐菜单与报价 ----------------
+
+@app.get("/api/menu/combos", tags=["combo"])
+def list_combos(db=Depends(get_db)):
+    """套餐菜单：组件槽位、可替换关系、补差、单点价与当前菜单修订。"""
+    return combo_svc.menu_combos_out(db)
+
+
+@app.post("/api/sessions/{session_id}/combo-quotes", tags=["combo"])
+def create_combo_quote(session_id: int, body: ComboQuoteIn, db=Depends(get_db)):
+    """新套餐报价（草稿，不占料）。报价同时给出整包/拆单两种价格与后果。"""
+    try:
+        q = combo_svc.create_combo_quote(db, session_id, body.model_dump(), get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return serializers.quote_out(db, q)
+
+
+@app.get("/api/sessions/{session_id}/quotes", tags=["combo"])
+def list_quotes(session_id: int, db=Depends(get_db)):
+    rows = db.scalars(
+        select(ComboQuote)
+        .where(ComboQuote.session_id == session_id)
+        .order_by(ComboQuote.id.desc())
+    ).all()
+    return [serializers.quote_out(db, q) for q in rows]
+
+
+@app.get("/api/quotes/{quote_id}", tags=["combo"])
+def get_quote(quote_id: int, db=Depends(get_db)):
+    q = db.get(ComboQuote, quote_id)
+    if q is None:
+        raise HTTPException(404, "报价单不存在")
+    return serializers.quote_out(db, q)
+
+
+@app.post("/api/quotes/{quote_id}/accept", tags=["combo"])
+def accept_quote(
+    quote_id: int,
+    body: AcceptQuoteIn,
+    db=Depends(get_db),
+    idempotency_key: str | None = Header(default=None),
+):
+    """接受报价：全部组件核验并原子预留；任一不足整次失败。
+
+    新套餐单必须指定 sale_mode（整包/拆单）；换菜/撤组件报价沿用销售行原方式。
+    """
+    scope = f"quote:{quote_id}:accept"
+    cached = idem_get(db, idempotency_key, scope)
+    if cached:
+        return cached[1]
+    try:
+        out = combo_svc.accept_quote(
+            db, quote_id, body.sale_mode, body.dispatch_policy, "customer", get_now(db)
+        )
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    idem_put(db, idempotency_key, scope, 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.post("/api/quotes/{quote_id}/reject", tags=["combo"])
+def reject_quote(quote_id: int, db=Depends(get_db)):
+    try:
+        q = combo_svc.reject_quote(db, quote_id, "customer", get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return serializers.quote_out(db, q)
+
+
+@app.post("/api/lines/{line_id}/swap-quotes", tags=["combo"])
+def create_swap_quote(line_id: int, body: SwapQuoteIn, db=Depends(get_db)):
+    """换菜报价：把某槽位组件换成替换菜，整行按当前菜单重报价（草稿）。"""
+    try:
+        q = combo_svc.create_swap_quote(db, line_id, body.model_dump(), get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return serializers.quote_out(db, q)
+
+
+@app.post("/api/lines/{line_id}/remove-quotes", tags=["combo"])
+def create_remove_quote(line_id: int, body: RemoveQuoteIn, db=Depends(get_db)):
+    """撤组件报价：为剩余组件重新报价（整包必须经此流程重确认，不能简单减单点价）。"""
+    try:
+        q = combo_svc.create_remove_quote(db, line_id, body.model_dump(), get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return serializers.quote_out(db, q)
+
+
+@app.post("/api/components/{component_id}/cancel", tags=["combo"])
+def cancel_component(
+    component_id: int,
+    db=Depends(get_db),
+    idempotency_key: str | None = Header(default=None),
+):
+    """拆单销售行的未开做组件独立取消（整包行须走撤组件报价）。"""
+    scope = f"component:{component_id}:cancel"
+    cached = idem_get(db, idempotency_key, scope)
+    if cached:
+        return cached[1]
+    try:
+        out = combo_svc.cancel_component(db, component_id, "customer", get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    idem_put(db, idempotency_key, scope, 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+# ---------------- 改单记录与销售厨房关系视图 ----------------
+
+@app.get("/api/sessions/{session_id}/changes", tags=["combo"])
+def list_changes(session_id: int, db=Depends(get_db)):
+    rows = db.scalars(
+        select(OrderChange)
+        .where(OrderChange.session_id == session_id)
+        .order_by(OrderChange.id.desc())
+    ).all()
+    return [serializers.change_out(c) for c in rows]
+
+
+@app.get("/api/sessions/{session_id}/relations", tags=["combo"])
+def session_relations(session_id: int, db=Depends(get_db)):
+    s = db.get(DiningSession, session_id)
+    if s is None:
+        raise HTTPException(404, "桌次不存在")
+    return serializers.relations_out(db, s)
+
+
+# ---------------- 菜单管理（变更产生新菜单修订） ----------------
+
+@app.patch("/api/menu/dishes/{code}", tags=["menu-admin"])
+def update_dish(code: str, body: DishUpdateIn, staff=Depends(current_staff), db=Depends(get_db)):
+    if staff.role != "manager":
+        raise HTTPException(403, "仅值班经理可改菜单")
+    try:
+        d = combo_svc.update_dish(db, code, body.model_dump(), staff, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return serializers.dish_out(d)
+
+
+@app.patch("/api/menu/substitutions/{sub_id}", tags=["menu-admin"])
+def update_substitution(
+    sub_id: int, body: SubstitutionUpdateIn, staff=Depends(current_staff), db=Depends(get_db)
+):
+    if staff.role != "manager":
+        raise HTTPException(403, "仅值班经理可改菜单")
+    try:
+        sub = combo_svc.update_substitution(db, sub_id, body.surcharge, staff, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return {"id": sub.id, "dish_code": sub.dish_code, "surcharge": sub.surcharge,
+            "revision": combo_svc.current_revision(db)}
 
 
 @app.get("/api/health", tags=["ops"])

@@ -80,6 +80,51 @@ print("== 7. 旧桌次晚到回执被拒 ==")
 r = c.post("/api/runner/handover", json={"item_ids": [hot_id]}, headers=login("runner_b"))
 check("旧桌次接手拒绝(409)", r.status_code == 409)
 
+print("== 8. 套餐报价确认制换菜（A+B 整包30元，B换C补10元） ==")
+s2 = c.post("/api/sessions", json={"physical_table_no": "E2E-2"}).json()
+menu = c.get("/api/menu/combos").json()
+mb01 = next(x for x in menu["combos"] if x["code"] == "MB01")
+check("菜单保留组件/替换/补差/单点价",
+      mb01["price"] == 3000 and len(mb01["slots"]) == 2
+      and mb01["slots"][1]["substitutions"][0]["surcharge"] == 1000
+      and mb01["slots"][1]["default_dish"]["price"] == 1500)
+q = c.post(f"/api/sessions/{s2['id']}/combo-quotes", json={
+    "combo_code": "MB01", "qty": 1,
+    "choices": [
+        {"slot_key": "main", "dish_code": "PA01", "spec": {"辣度": "不辣"}},
+        {"slot_key": "soup", "dish_code": "PC01", "spec": {"温度": "常温"}},
+    ],
+}).json()
+check("同一需求给出整包40元/拆单45元", q["package_total"] == 4000 and q["split_total"] == 4500)
+check("草稿不占料", all(d["reserved"] == 0 or d["code"] not in ("PA01", "PC01")
+                        for d in c.get("/api/dishes").json()))
+r = c.post(f"/api/quotes/{q['id']}/accept", json={"sale_mode": "package"})
+check("整包接受应收4000", r.status_code == 200 and r.json()["accepted_total"] == 4000)
+rel = c.get(f"/api/sessions/{s2['id']}/relations").json()
+line = rel["lines"][0]
+check("销售行与厨房菜品分开关联（2组件2工作项）",
+      line["accepted_total"] == 4000
+      and len(line["components"]) == 2
+      and sum(len(cp["work_items"]) for cp in line["components"]) == 2)
+
+# 换菜 C→B（报价确认），再撤 B 为剩余 A 重报价
+sq = c.post(f"/api/lines/{line['line_id']}/swap-quotes", json={
+    "slot_key": "soup", "to_dish_code": "PB01", "spec": {"咸淡": "标准"}}).json()
+check("换菜回报整包30元", sq["package_total"] == 3000)
+r = c.post(f"/api/quotes/{sq['id']}/accept", json={})
+check("换菜接受后应收3000", r.status_code == 200 and r.json()["accepted_total"] == 3000)
+rq = c.post(f"/api/lines/{line['line_id']}/remove-quotes", json={"slot_key": "soup"}).json()
+check("撤B为剩余A重报价2000（非3000-1500）", rq["package_total"] == 2000)
+r = c.post(f"/api/quotes/{rq['id']}/accept", json={})
+rel = c.get(f"/api/sessions/{s2['id']}/relations").json()
+line = rel["lines"][0]
+active = [cp for cp in line["components"] if cp["status"] == "active"]
+check("整包撤B后只剩A且应收2000",
+      r.status_code == 200 and line["accepted_total"] == 2000
+      and len(active) == 1 and active[0]["dish_code"] == "PA01")
+changes = c.get(f"/api/sessions/{s2['id']}/changes").json()
+check("改单记录可追溯每次变化", len([x for x in changes if x["kind"] == "quote_accepted"]) == 3)
+
 print()
 print("RESULT:", "ALL PASS" if check.failed == 0 else f"{check.failed} FAILED")
 sys.exit(1 if check.failed else 0)

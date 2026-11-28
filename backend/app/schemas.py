@@ -53,3 +53,41 @@ class DisposalConfirmIn(BaseModel):
 
 class AdvanceIn(BaseModel):
     seconds: int = Field(ge=1, le=7200)
+
+
+# ---------------- 套餐报价 ----------------
+
+class QuoteChoiceIn(BaseModel):
+    slot_key: str
+    dish_code: str
+    spec: dict
+
+
+class ComboQuoteIn(BaseModel):
+    combo_code: str
+    qty: int = Field(default=1, ge=1, le=10)
+    choices: list[QuoteChoiceIn] = Field(min_length=1)
+
+
+class AcceptQuoteIn(BaseModel):
+    sale_mode: Optional[str] = Field(default=None, pattern="^(package|split)$")
+    dispatch_policy: str = Field(default="batch", pattern="^(batch|immediate)$")
+
+
+class SwapQuoteIn(BaseModel):
+    slot_key: str
+    to_dish_code: str
+    spec: dict
+
+
+class RemoveQuoteIn(BaseModel):
+    slot_key: str
+
+
+class DishUpdateIn(BaseModel):
+    price: Optional[int] = Field(default=None, ge=0)
+    daily_total: Optional[int] = Field(default=None, ge=0)
+
+
+class SubstitutionUpdateIn(BaseModel):
+    surcharge: int = Field(ge=0)
